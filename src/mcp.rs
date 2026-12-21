@@ -455,6 +455,20 @@ pub async fn mcp_proxy(
     let resp = match req.headers(upstream_headers).send().await {
         Ok(r) => r,
         Err(e) => {
+            if method == Method::DELETE {
+                if let Some(sid) = &session_id {
+                    state.mcp_sessions.invalidate(sid).await;
+                }
+                tracing::warn!(
+                    "mcp upstream DELETE failed — session terminated locally{}: {}",
+                    session_suffix(session_id.as_deref()),
+                    e
+                );
+                return Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| rpc_error(StatusCode::BAD_GATEWAY, "failed to build response"));
+            }
             tracing::error!("mcp upstream request failed: {}", e);
             return rpc_error_with_id(
                 StatusCode::BAD_GATEWAY,
@@ -490,6 +504,26 @@ pub async fn mcp_proxy(
         tracing::warn!("MCP upstream 429 on App installation token ({})", cred_label);
     }
 
+    // Session termination is local: upstream DELETE is best-effort cleanup.
+    // Some upstreams (including GitHub's hosted MCP readonly endpoint) return
+    // 405 for DELETE; do not pass non-2xx upstream statuses through downstream.
+    if method == Method::DELETE {
+        if let Some(sid) = &session_id {
+            state.mcp_sessions.invalidate(sid).await;
+        }
+        if !resp.status().is_success() {
+            tracing::warn!(
+                "mcp upstream DELETE returned {}{} — session terminated locally",
+                resp.status(),
+                session_suffix(session_id.as_deref())
+            );
+        }
+        return Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Body::empty())
+            .unwrap_or_else(|_| rpc_error(StatusCode::BAD_GATEWAY, "failed to build response"));
+    }
+
     // Pin new sessions: upstream returns Mcp-Session-Id on initialize.
     // The pin binds the session to the exact credential and the agent that
     // initialized it. Routed credentials are never pinned here — their
@@ -505,13 +539,6 @@ pub async fn mcp_proxy(
                 );
                 state.mcp_sessions.insert(sid.to_string(), new_pin).await;
             }
-        }
-    }
-
-    // Session termination: drop the pin
-    if method == Method::DELETE {
-        if let Some(sid) = &session_id {
-            state.mcp_sessions.invalidate(sid).await;
         }
     }
 
@@ -1814,7 +1841,17 @@ async fn multi_fanout(
         };
         match req.headers(h).send().await {
             Ok(resp) => {
-                if owner == primary && primary_result.is_none() {
+                if *method == Method::DELETE {
+                    if !resp.status().is_success() {
+                        tracing::warn!(
+                            "mcp multi DELETE for owner {} returned {}{} — session terminated locally",
+                            owner,
+                            resp.status(),
+                            session_suffix(Some(downstream_sid))
+                        );
+                    }
+                    let _ = resp.bytes().await;
+                } else if owner == primary && primary_result.is_none() {
                     let status = StatusCode::from_u16(resp.status().as_u16())
                         .unwrap_or(StatusCode::BAD_GATEWAY);
                     let mut builder = Response::builder().status(status);
@@ -1842,9 +1879,16 @@ async fn multi_fanout(
         }
     }
 
-    // Session termination: drop the whole multi-route pin
+    // Session termination is local: drop the whole multi-route pin and return
+    // 204 regardless of whether upstreams accepted DELETE.
     if *method == Method::DELETE {
         state.mcp_sessions.invalidate(downstream_sid).await;
+        return Some(
+            Response::builder()
+                .status(StatusCode::NO_CONTENT)
+                .body(Body::empty())
+                .unwrap_or_else(|_| rpc_error(StatusCode::BAD_GATEWAY, "failed to build response")),
+        );
     }
 
     Some(primary_result.unwrap_or_else(|| rpc_error(StatusCode::BAD_GATEWAY, "upstream request failed")))
@@ -2575,11 +2619,71 @@ data: "id":1,"result":{"tools":[]}}
             .body(Body::empty())
             .unwrap();
         let resp = mcp_app(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
         // DELETE was forwarded upstream and the local pin was dropped
         assert_eq!(captured.lock().unwrap()[0].method, "DELETE");
         assert!(state.mcp_sessions.get("dead-sess").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_proxy_delete_upstream_405_returns_204_and_unpins_session() {
+        let captured: CapturedLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::any(
+                    |State(captured): State<CapturedLog>,
+                     method: Method,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let resp = mock_upstream_handler(State(captured), method.clone(), headers, body).await;
+                        if method == Method::DELETE {
+                            return Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .body(Body::from("method not allowed"))
+                                .unwrap();
+                        }
+                        resp
+                    },
+                ),
+            )
+            .with_state(captured.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let url = format!("http://{}", addr);
+
+        let state = test_state_with(&["alice"], &url, &[]);
+        state
+            .mcp_sessions
+            .insert("dead-sess".to_string(), pin("alice", None))
+            .await;
+
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/mcp")
+            .header("mcp-session-id", "dead-sess")
+            .body(Body::empty())
+            .unwrap();
+        let resp = mcp_app(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(captured.lock().unwrap().len(), 1);
+        assert_eq!(captured.lock().unwrap()[0].method, "DELETE");
+        assert!(state.mcp_sessions.get("dead-sess").await.is_none());
+
+        // Subsequent POST with the terminated session returns 404 without forwarding
+        let resp = mcp_app(state)
+            .oneshot(post_frame(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                &[("mcp-session-id", "dead-sess")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(captured.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -4461,7 +4565,7 @@ data: "id":1,"result":{"tools":[]}}
             .body(Body::empty())
             .unwrap();
         let resp = mcp_app(state.clone()).oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
 
         // Every installation's upstream session was terminated, each with
         // its own credential
@@ -4480,6 +4584,74 @@ data: "id":1,"result":{"tools":[]}}
         }
 
         assert!(state.mcp_sessions.get("sess-ghs_oablab").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_multi_delete_upstream_405_returns_204_and_unpins_session() {
+        let captured: CapturedLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::any(
+                    |State(captured): State<CapturedLog>,
+                     method: Method,
+                     headers: HeaderMap,
+                     body: Bytes| async move {
+                        let resp =
+                            mock_upstream_handler_multi(State(captured), method.clone(), headers, body)
+                                .await;
+                        if method == Method::DELETE {
+                            return Response::builder()
+                                .status(StatusCode::METHOD_NOT_ALLOWED)
+                                .body(Body::from("method not allowed"))
+                                .unwrap();
+                        }
+                        resp
+                    },
+                ),
+            )
+            .with_state(captured.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let url = format!("http://{}", addr);
+
+        let state = test_state_multi(&url, false, None).await;
+        mcp_app(state.clone())
+            .oneshot(post_frame(MULTI_INIT, &[("x-octobroker-key", "key-b0")]))
+            .await
+            .unwrap();
+        captured.lock().unwrap().clear();
+
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/mcp")
+            .header("x-octobroker-key", "key-b0")
+            .header("mcp-session-id", "sess-ghs_oablab")
+            .body(Body::empty())
+            .unwrap();
+        let resp = mcp_app(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        {
+            let reqs = captured.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert!(reqs.iter().all(|r| r.method == "DELETE"));
+        }
+        assert!(state.mcp_sessions.get("sess-ghs_oablab").await.is_none());
+
+        // Subsequent POST with the terminated multi-route session returns 404
+        let resp = mcp_app(state)
+            .oneshot(post_frame(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+                &[("x-octobroker-key", "key-b0"), ("mcp-session-id", "sess-ghs_oablab")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(captured.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
