@@ -1,0 +1,88 @@
+name: Label stale pending-contributor PRs
+
+on:
+  schedule:
+    - cron: '0 * * * *'  # hourly
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-stale:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const CONTRIBUTOR = 'pending-contributor';
+            const CLOSING = 'closing-soon';
+            const STALE_DAYS = 1;
+            const CLOSING_HOURS = 48;
+            const cutoff = new Date(Date.now() - STALE_DAYS * 24 * 60 * 60 * 1000);
+
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo,
+              state: 'open',
+              per_page: 100
+            });
+
+            for (const pr of prs) {
+              const labels = pr.labels.map(l => l.name);
+              if (!labels.includes(CONTRIBUTOR)) continue;
+              if (labels.includes(CLOSING)) continue;
+
+              // Find when pending-contributor was last applied (paginated)
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                ...context.repo,
+                issue_number: pr.number,
+                per_page: 100
+              });
+
+              const labelEvent = events
+                .filter(e => e.event === 'labeled' && e.label?.name === CONTRIBUTOR)
+                .pop();
+
+              if (!labelEvent) continue;
+
+              const labeledAt = new Date(labelEvent.created_at);
+              if (labeledAt > cutoff) continue;
+
+              // Compute a single authoritative deadline and record head SHA + close_at in the marker
+              // so pending-maintainer.yml and close-stale-prs.yml share the exact same values.
+              // Always post a fresh heads-up comment BEFORE applying closing-soon.
+              const closeAt = new Date(Date.now() + CLOSING_HOURS * 60 * 60 * 1000);
+              const closeAtIso = closeAt.toISOString();
+              const deadlineUtc = `${closeAtIso.slice(0, 16).replace('T', ' ')} UTC`;
+              const marker = `<!-- openab-stale-contributor-check head=${pr.head.sha} close_at=${closeAtIso} -->`;
+              const msg = [
+                marker,
+                `Hi @${pr.user.login} — a friendly heads-up from the maintainer side.`,
+                '',
+                `This PR has been waiting on your response (labeled \`${CONTRIBUTOR}\` since ${labeledAt.toISOString().slice(0, 10)}) ` +
+                  `for over 24 hours, so we're marking it \`${CLOSING}\`. ` +
+                  `If we don't hear back within ${CLOSING_HOURS} hours — by **${deadlineUtc}** — we'll close the PR to keep the queue tidy.`,
+                '',
+                `Closing would not be a rejection: you're welcome to reopen this PR, or resubmit, whenever you're ready to pick it back up.`,
+                '',
+                `Commenting (including review-thread replies) or pushing new commits will clear \`${CLOSING}\` and reset the clock. ` +
+                  `If you're stuck or have questions, say the word — we're happy to help. Thanks again for the contribution!`
+              ].join('\n');
+
+              await github.rest.issues.createComment({
+                ...context.repo,
+                issue_number: pr.number,
+                body: msg
+              });
+
+              await github.rest.issues.addLabels({
+                ...context.repo,
+                issue_number: pr.number,
+                labels: [CLOSING]
+              });
+
+              console.log(`#${pr.number} — ${CONTRIBUTOR} since ${labeledAt.toISOString()}, posted heads-up (head=${pr.head.sha}, close_at=${closeAtIso}) and added ${CLOSING}`);
+            }
