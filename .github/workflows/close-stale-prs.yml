@@ -1,10 +1,5 @@
 name: Close Stale closing-soon PRs
 
-# Companion to pr-discussion-check.yml (same rule as openabdev/openab): a PR that
-# has carried `closing-soon` for more than a day is closed with a comment.
-# pr-discussion-check removes the label as soon as a Discord link is added, so
-# only PRs that never got one are closed.
-
 on:
   schedule:
     - cron: '0 */6 * * *'  # every 6 hours
@@ -20,40 +15,80 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      - uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7.0.1
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const label = 'closing-soon';
-            const staleDays = 1;
+            const staleDays = 2;
             const cutoff = new Date(Date.now() - staleDays * 24 * 60 * 60 * 1000);
 
-            const prs = await github.paginate(github.rest.pulls.list, {
+            const prs = await github.rest.pulls.list({
               ...context.repo,
               state: 'open',
               per_page: 100
             });
 
-            for (const pr of prs) {
+            for (const pr of prs.data) {
               if (!pr.labels.some(l => l.name === label)) continue;
 
-              // When the label was (last) added.
-              const events = await github.paginate(github.rest.issues.listEvents, {
+              // Find when the label was added
+              const events = await github.rest.issues.listEvents({
                 ...context.repo,
                 issue_number: pr.number,
                 per_page: 100
               });
-              const labelEvent = events
+
+              const labelEvent = events.data
                 .filter(e => e.event === 'labeled' && e.label?.name === label)
                 .pop();
+
               if (!labelEvent) continue;
 
               const labeledAt = new Date(labelEvent.created_at);
               if (labeledAt > cutoff) continue;
 
+              // Recheck author activity (comments and commits/pushes) since closing-soon was applied
+              const authorLogin = pr.user.login;
+              const { data: comments } = await github.rest.issues.listComments({
+                ...context.repo,
+                issue_number: pr.number,
+                per_page: 100
+              });
+              const authorCommented = comments.some(
+                c => c.user?.login === authorLogin && new Date(c.created_at) > labeledAt
+              );
+              if (authorCommented) {
+                console.log(`Skipping PR #${pr.number} — author @${authorLogin} commented after ${labeledAt.toISOString()}`);
+                continue;
+              }
+
+              const { data: commits } = await github.rest.pulls.listCommits({
+                ...context.repo,
+                pull_number: pr.number,
+                per_page: 100
+              });
+              const authorCommitted = commits.some(c => {
+                const ts = c.commit?.committer?.date || c.commit?.author?.date;
+                if (!ts || new Date(ts) <= labeledAt) return false;
+                const login = c.author?.login || c.committer?.login;
+                return !login || login === authorLogin;
+              });
+              if (authorCommitted) {
+                console.log(`Skipping PR #${pr.number} — new commit pushed after ${labeledAt.toISOString()}`);
+                continue;
+              }
+
+              const msg = [
+                `Hi @${authorLogin} — we're closing this PR for now since it has had the \`${label}\` label for over ${staleDays * 24} hours without an update.`,
+                '',
+                `Closing is not a rejection: you're welcome to reopen this PR, or submit a new one linking back here, whenever you're ready to pick it back up. ` +
+                  `If you get stuck or need a hand, feel free to reach out. Thanks again for contributing!`
+              ].join('\n');
+
               await github.rest.issues.createComment({
                 ...context.repo,
                 issue_number: pr.number,
-                body: `🔒 Auto-closing: this PR has had the \`${label}\` label for more than ${staleDays} day without a Discord Discussion URL.\n\nIf you'd like to continue working on this, please add the link and reopen, or submit a new PR and link to this one.`
+                body: msg
               });
 
               await github.rest.pulls.update({
