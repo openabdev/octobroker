@@ -1103,45 +1103,54 @@ async fn handle_comment_visibility(
             "variables": { "subjectId": node_id }
         })
     };
+    let op_name = if minimize {
+        "minimize_comment"
+    } else {
+        "restore_comment"
+    };
     let (status, body) = match execute_graphql(state, cred, graphql_url, &payload).await {
         Ok(result) => result,
         Err(()) => {
-            tracing::error!(
-                "custom minimize_comment request failed for {}/{}",
-                owner,
-                repo
-            );
+            tracing::error!("custom {} request failed for {}/{}", op_name, owner, repo);
             return local_tool_error(
                 frame.rpc_id.as_ref(),
                 StatusCode::BAD_GATEWAY,
-                "GitHub minimize comment request failed",
+                if minimize {
+                    "GitHub minimize comment request failed"
+                } else {
+                    "GitHub restore comment request failed"
+                },
             );
         }
     };
-    let minimized = body
+    let state_matches = body
         .pointer(if minimize {
             "/data/minimizeComment/minimizedComment/isMinimized"
         } else {
             "/data/unminimizeComment/unminimizedComment/isMinimized"
         })
         .and_then(|value| value.as_bool())
-        == Some(true);
-    if !status.is_success() || body.get("errors").is_some() || !minimized {
-        tracing::warn!("GitHub minimize_comment failed for {}/{}", owner, repo);
+        == Some(minimize);
+    if !status.is_success() || body.get("errors").is_some() || !state_matches {
+        tracing::warn!("GitHub {} failed for {}/{}", op_name, owner, repo);
         return local_tool_error(
             frame.rpc_id.as_ref(),
             status,
-            "GitHub rejected comment minimization",
+            if minimize {
+                "GitHub rejected comment minimization"
+            } else {
+                "GitHub rejected comment restoration"
+            },
         );
     }
 
+    let message = if minimize {
+        format!("Comment minimized as {}", classifier)
+    } else {
+        "Comment restored".to_string()
+    };
     LocalToolResponse {
-        response: tool_response(
-            frame.rpc_id.as_ref(),
-            false,
-            StatusCode::OK,
-            format!("Comment minimized as {}", classifier),
-        ),
+        response: tool_response(frame.rpc_id.as_ref(), false, StatusCode::OK, message),
         http_status: status.as_u16(),
         tool_error: Some(false),
     }
@@ -3447,6 +3456,16 @@ data: "id":1,"result":{"tools":[]}}
         node_repo: &'static str,
         verify_errors: bool,
     ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        spawn_mock_graphql_with_unminimize(author_login, node_repo, verify_errors, Some(false))
+            .await
+    }
+
+    async fn spawn_mock_graphql_with_unminimize(
+        author_login: &'static str,
+        node_repo: &'static str,
+        verify_errors: bool,
+        unminimize_is_minimized: Option<bool>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
         use axum::{routing::post, Json, Router};
         type Log = Arc<std::sync::Mutex<Vec<serde_json::Value>>>;
         let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3459,6 +3478,16 @@ data: "id":1,"result":{"tools":[]}}
                     log.lock().unwrap().push(body);
                     return Json(serde_json::json!({
                         "data": {"minimizeComment": {"minimizedComment": {"isMinimized": true}}}
+                    }));
+                }
+                if query.contains("UnminimizeComment") {
+                    log.lock().unwrap().push(body);
+                    let comment = match unminimize_is_minimized {
+                        Some(v) => serde_json::json!({ "isMinimized": v }),
+                        None => serde_json::json!({}),
+                    };
+                    return Json(serde_json::json!({
+                        "data": {"unminimizeComment": {"unminimizedComment": comment}}
                     }));
                 }
                 if verify_errors {
@@ -3581,6 +3610,142 @@ data: "id":1,"result":{"tools":[]}}
         let resp = mcp_app(state)
             .oneshot(post_frame(
                 r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"octobroker_review_minimize_comment","arguments":{"owner":"openabdev","repo":"octobroker","node_id":"MDU6SXNzdWUx","classifier":"OUTDATED"}}}"#,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_tool_denied(resp, 1, "local write tools").await;
+        assert_eq!(captured.lock().unwrap().len(), 0);
+    }
+
+    // ---- octobroker-owned tool: restore comment (mock GraphQL) ----
+
+    fn restore_frame(owner: &str, repo: &str) -> Frame {
+        Frame {
+            method: "tools/call".to_string(),
+            rpc_id: Some(serde_json::json!(1)),
+            tool: Some(RESTORE_COMMENT_TOOL.to_string()),
+            arguments: Some(serde_json::json!({
+                "owner": owner,
+                "repo": repo,
+                "node_id": "IC_kwDOtest",
+            })),
+        }
+    }
+
+    async fn response_text(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn test_restore_accepts_app_bot_authored_comment() {
+        let (gql, mutations) =
+            spawn_mock_graphql("oab-octobroker", "openabdev/octobroker", false).await;
+        let state = test_state_full(&["alice"], "http://unused", &[], vec![]);
+        let frame = restore_frame("openabdev", "octobroker");
+        let out = handle_restore_comment(&state, &app_cred(), &frame, &gql).await;
+        assert_eq!(out.http_status, 200);
+        assert_eq!(out.tool_error, Some(false));
+        let text = response_text(out.response).await;
+        assert_eq!(text, "Comment restored");
+        let recorded = mutations.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "exactly one mutation");
+        assert!(recorded[0]["query"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("UnminimizeComment"));
+        assert_eq!(recorded[0]["variables"]["subjectId"], "IC_kwDOtest");
+        assert!(recorded[0]["variables"].get("classifier").is_none());
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_still_minimized_or_missing_state() {
+        let state = test_state_full(&["alice"], "http://unused", &[], vec![]);
+        let frame = restore_frame("openabdev", "octobroker");
+
+        // Upstream reports isMinimized: true -> fail closed.
+        let (gql_true, mutations_true) = spawn_mock_graphql_with_unminimize(
+            "oab-octobroker",
+            "openabdev/octobroker",
+            false,
+            Some(true),
+        )
+        .await;
+        let out = handle_restore_comment(&state, &app_cred(), &frame, &gql_true).await;
+        assert_eq!(out.tool_error, Some(true));
+        let text = response_text(out.response).await;
+        assert_eq!(text, "GitHub rejected comment restoration");
+        assert_eq!(mutations_true.lock().unwrap().len(), 1);
+
+        // Upstream omits isMinimized (None) -> fail closed.
+        let (gql_none, mutations_none) = spawn_mock_graphql_with_unminimize(
+            "oab-octobroker",
+            "openabdev/octobroker",
+            false,
+            None,
+        )
+        .await;
+        let out = handle_restore_comment(&state, &app_cred(), &frame, &gql_none).await;
+        assert_eq!(out.tool_error, Some(true));
+        let text = response_text(out.response).await;
+        assert_eq!(text, "GitHub rejected comment restoration");
+        assert_eq!(mutations_none.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_human_authored_comment() {
+        let (gql, mutations) =
+            spawn_mock_graphql("chaodu-agent", "openabdev/octobroker", false).await;
+        let state = test_state_full(&["alice"], "http://unused", &[], vec![]);
+        let frame = restore_frame("openabdev", "octobroker");
+        let out = handle_restore_comment(&state, &app_cred(), &frame, &gql).await;
+        assert_eq!(out.tool_error, Some(true));
+        assert!(
+            mutations.lock().unwrap().is_empty(),
+            "no mutation for foreign authors"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_repo_mismatch() {
+        let (gql, mutations) =
+            spawn_mock_graphql("oab-octobroker", "openabdev/other-repo", false).await;
+        let state = test_state_full(&["alice"], "http://unused", &[], vec![]);
+        let frame = restore_frame("openabdev", "octobroker");
+        let out = handle_restore_comment(&state, &app_cred(), &frame, &gql).await;
+        assert_eq!(out.http_status, StatusCode::FORBIDDEN.as_u16());
+        assert_eq!(out.tool_error, Some(true));
+        assert!(
+            mutations.lock().unwrap().is_empty(),
+            "no cross-repo mutation"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_restore_rejects_graphql_errors() {
+        let (gql, mutations) =
+            spawn_mock_graphql("oab-octobroker", "openabdev/octobroker", true).await;
+        let state = test_state_full(&["alice"], "http://unused", &[], vec![]);
+        let frame = restore_frame("openabdev", "octobroker");
+        let out = handle_restore_comment(&state, &app_cred(), &frame, &gql).await;
+        assert_eq!(out.tool_error, Some(true));
+        assert!(mutations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_phase1_mode_denies_local_restore_tool() {
+        let (url, captured) = spawn_mock_upstream().await;
+        let state = test_state_full(&["alice"], &url, &[], vec![]);
+        let resp = mcp_app(state)
+            .oneshot(post_frame(
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"octobroker_review_restore_comment","arguments":{"owner":"openabdev","repo":"octobroker","node_id":"MDU6SXNzdWUx"}}}"#,
                 &[],
             ))
             .await
